@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-wav (chunk, segment & header framing bounds).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record SegmentFrame : Type 0 where
+  pub hdr_len : ℕ
+  pub data_len : ℕ
+  pub pad_len : ℕ
+
+unfoldable pub segment_total : SegmentFrame → ℕ
+segment_total s = (s.hdr_len + s.data_len) + s.pad_len
+
+pub theorem_strip_pad :
+    (s : SegmentFrame) → segment_total s - s.pad_len ≡ s.hdr_len + s.data_len
+unfolding segment_total
+theorem_strip_pad s = add-sub_cancel (s.hdr_len + s.data_len) s.pad_len
+
+pub theorem_strip_hdr :
+    (h d : ℕ) → (h + d) - h ≡ d
+theorem_strip_hdr h d = add-sub_cancel_left h d
+
+pub theorem_slice_budget :
+    (total off : ℕ) → off ≤ total → off + (total - off) ≡ total
+theorem_slice_budget _ _ h = add-sub_of_le h
+
+pub theorem_align_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_align_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_frame_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_frame_assoc a b c = add_assoc a b c
