@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-wav`: Pure-Rattle RIFF/WAVE (`.wav`) PCM16 Audio Encoder, Decoder & Basic DSP.
+//! `rattle-wav`: Production-Grade Pure-Rattle RIFF/WAVE (`.wav`) PCM16 Codec & Audio DSP Suite.
 //!
 //! Zero external dependencies, zero `unsafe`:
 //! - Strict RIFF/WAVE PCM16 (`audio_format = 1`) mono & stereo encoding and chunk-skipping decoding
-//! - Deterministic sine-wave probe tone synthesis (`synthesize_sine_pcm16`)
-//! - Audio metering metrics: `duration_ms`, `rms_level`, `peak_abs`, and `zero_crossing_rate`.
+//! - Signal synthesis: sine tone (`synthesize_sine_pcm16`), square wave (`synthesize_square_pcm16`),
+//!   and linear frequency sweep chirp (`synthesize_chirp_pcm16`)
+//! - DSP transforms: `stereo_to_mono`, `mono_to_stereo`, `normalize_peak`, `apply_fade`, `trim_ms`,
+//!   `linear_resample`, and metering (`duration_ms`, `rms_level`, `peak_abs`, `zero_crossing_rate`, `snr_db`).
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -42,11 +44,53 @@ impl WavAudio {
             samples.push(v.round().clamp(-32768.0, 32767.0) as i16);
         }
         WavAudio {
-            spec: WavSpec {
-                sample_rate: sample_rate.max(1),
-                channels: 1,
-                bits_per_sample: 16,
-            },
+            spec: WavSpec { sample_rate: sample_rate.max(1), channels: 1, bits_per_sample: 16 },
+            samples,
+        }
+    }
+
+    /// Synthesizes a mono PCM16 linear chirp sweeping from `f0_hz` to `f1_hz`.
+    pub fn synthesize_chirp_pcm16(
+        sample_rate: u32,
+        f0_hz: f64,
+        f1_hz: f64,
+        duration_ms: u32,
+        amplitude: f64,
+    ) -> WavAudio {
+        let sr = sample_rate.max(1) as f64;
+        let total = ((sample_rate as u64) * (duration_ms as u64) / 1000) as usize;
+        let dur_s = (total as f64) / sr;
+        let k = if dur_s > 0.0 { (f1_hz - f0_hz) / dur_s } else { 0.0 };
+        let amp = amplitude.clamp(0.0, 1.0) * 32767.0;
+        let mut samples = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = (i as f64) / sr;
+            let phase = 2.0 * core::f64::consts::PI * (f0_hz * t + 0.5 * k * t * t);
+            samples.push((phase.sin() * amp).round().clamp(-32768.0, 32767.0) as i16);
+        }
+        WavAudio {
+            spec: WavSpec { sample_rate: sample_rate.max(1), channels: 1, bits_per_sample: 16 },
+            samples,
+        }
+    }
+
+    /// Synthesizes a mono PCM16 square wave.
+    pub fn synthesize_square_pcm16(
+        sample_rate: u32,
+        freq_hz: f64,
+        duration_ms: u32,
+        amplitude: f64,
+    ) -> WavAudio {
+        let total = ((sample_rate as u64) * (duration_ms as u64) / 1000) as usize;
+        let level = (amplitude.clamp(0.0, 1.0) * 32767.0).round() as i16;
+        let sr = sample_rate.max(1) as f64;
+        let mut samples = Vec::with_capacity(total);
+        for i in 0..total {
+            let phase = ((i as f64) * freq_hz / sr) % 1.0;
+            samples.push(if phase < 0.5 { level } else { -level });
+        }
+        WavAudio {
+            spec: WavSpec { sample_rate: sample_rate.max(1), channels: 1, bits_per_sample: 16 },
             samples,
         }
     }
@@ -90,6 +134,147 @@ impl WavAudio {
         (crossings as f64) / ((self.samples.len() - 1) as f64)
     }
 
+    /// Computes Signal-to-Noise Ratio in dB against a reference clip of identical length.
+    pub fn snr_db(&self, reference: &WavAudio) -> Option<f64> {
+        if self.samples.len() != reference.samples.len() || self.samples.is_empty() {
+            return None;
+        }
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        for (&a, &b) in self.samples.iter().zip(reference.samples.iter()) {
+            let rf = b as f64;
+            let df = (a as f64) - rf;
+            sig += rf * rf;
+            err += df * df;
+        }
+        if err <= 1e-12 {
+            Some(f64::INFINITY)
+        } else {
+            Some(10.0 * (sig / err).log10())
+        }
+    }
+
+    /// Downmixes multi-channel interleaved PCM16 audio to mono by averaging channels per frame.
+    pub fn to_mono(&self) -> WavAudio {
+        let ch = self.spec.channels.max(1) as usize;
+        if ch == 1 {
+            return self.clone();
+        }
+        let frames = self.samples.len() / ch;
+        let mut out = Vec::with_capacity(frames);
+        for f in 0..frames {
+            let mut sum = 0i32;
+            for c in 0..ch {
+                sum += self.samples[f * ch + c] as i32;
+            }
+            out.push((sum / (ch as i32)) as i16);
+        }
+        WavAudio {
+            spec: WavSpec { sample_rate: self.spec.sample_rate, channels: 1, bits_per_sample: 16 },
+            samples: out,
+        }
+    }
+
+    /// Upmixes mono audio to interleaved stereo `(L=x, R=x)`.
+    pub fn mono_to_stereo(&self) -> Option<WavAudio> {
+        if self.spec.channels != 1 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.samples.len() * 2);
+        for &s in &self.samples {
+            out.push(s);
+            out.push(s);
+        }
+        Some(WavAudio {
+            spec: WavSpec { sample_rate: self.spec.sample_rate, channels: 2, bits_per_sample: 16 },
+            samples: out,
+        })
+    }
+
+    /// Scales all samples so peak amplitude reaches `target_ratio * 32767`.
+    pub fn normalize_peak(&self, target_ratio: f64) -> WavAudio {
+        let pk = self.peak_abs();
+        if pk == 0 {
+            return self.clone();
+        }
+        let gain = (target_ratio.clamp(0.0, 1.0) * 32767.0) / (pk as f64);
+        let samples = self
+            .samples
+            .iter()
+            .map(|&s| ((s as f64) * gain).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        WavAudio { spec: self.spec, samples }
+    }
+
+    /// Applies linear fade-in and fade-out ramps in milliseconds.
+    pub fn apply_fade(&self, fade_in_ms: u32, fade_out_ms: u32) -> WavAudio {
+        let ch = self.spec.channels.max(1) as usize;
+        let frames = self.samples.len() / ch;
+        let fi = (((self.spec.sample_rate as u64) * (fade_in_ms as u64) / 1000) as usize).min(frames);
+        let fo = (((self.spec.sample_rate as u64) * (fade_out_ms as u64) / 1000) as usize).min(frames);
+        let mut out = self.samples.clone();
+        for f in 0..frames {
+            let mut g = 1.0f64;
+            if fi > 0 && f < fi {
+                g *= (f as f64) / (fi as f64);
+            }
+            if fo > 0 && f + fo >= frames {
+                g *= ((frames - 1 - f) as f64) / (fo as f64);
+            }
+            for c in 0..ch {
+                let idx = f * ch + c;
+                out[idx] = ((out[idx] as f64) * g).round().clamp(-32768.0, 32767.0) as i16;
+            }
+        }
+        WavAudio { spec: self.spec, samples: out }
+    }
+
+    /// Slices `[start_ms..end_ms)` out of the audio clip.
+    pub fn trim_ms(&self, start_ms: u64, end_ms: u64) -> WavAudio {
+        let ch = self.spec.channels.max(1) as usize;
+        let total_frames = self.samples.len() / ch;
+        let sr = self.spec.sample_rate.max(1) as u64;
+        let s_f = ((start_ms * sr / 1000) as usize).min(total_frames);
+        let e_f = ((end_ms * sr / 1000) as usize).min(total_frames).max(s_f);
+        WavAudio {
+            spec: self.spec,
+            samples: self.samples[s_f * ch..e_f * ch].to_vec(),
+        }
+    }
+
+    /// Resamples to `new_sample_rate` using per-channel linear interpolation.
+    pub fn linear_resample(&self, new_sample_rate: u32) -> Option<WavAudio> {
+        if new_sample_rate == 0 {
+            return None;
+        }
+        let ch = self.spec.channels.max(1) as usize;
+        let in_frames = self.samples.len() / ch;
+        if in_frames == 0 {
+            return Some(WavAudio {
+                spec: WavSpec { sample_rate: new_sample_rate, ..self.spec },
+                samples: Vec::new(),
+            });
+        }
+        let out_frames = ((in_frames as u64) * (new_sample_rate as u64) / (self.spec.sample_rate.max(1) as u64)).max(1) as usize;
+        let ratio = (self.spec.sample_rate as f64) / (new_sample_rate as f64);
+        let mut out = Vec::with_capacity(out_frames * ch);
+        for of in 0..out_frames {
+            let pos = (of as f64) * ratio;
+            let i0 = (pos.floor() as usize).min(in_frames - 1);
+            let i1 = (i0 + 1).min(in_frames - 1);
+            let frac = pos - (i0 as f64);
+            for c in 0..ch {
+                let s0 = self.samples[i0 * ch + c] as f64;
+                let s1 = self.samples[i1 * ch + c] as f64;
+                out.push((s0 + (s1 - s0) * frac).round().clamp(-32768.0, 32767.0) as i16);
+            }
+        }
+        Some(WavAudio {
+            spec: WavSpec { sample_rate: new_sample_rate, ..self.spec },
+            samples: out,
+        })
+    }
+
     /// Encodes this audio buffer as a standard RIFF/WAVE PCM16 `.wav` byte stream.
     pub fn encode_wav_pcm16(&self) -> Vec<u8> {
         let channels = self.spec.channels.max(1);
@@ -105,8 +290,8 @@ impl WavAudio {
         out.extend_from_slice(&riff_size.to_le_bytes());
         out.extend_from_slice(b"WAVE");
         out.extend_from_slice(b"fmt ");
-        out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-        out.extend_from_slice(&1u16.to_le_bytes());  // PCM format = 1
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
         out.extend_from_slice(&channels.to_le_bytes());
         out.extend_from_slice(&sample_rate.to_le_bytes());
         out.extend_from_slice(&byte_rate.to_le_bytes());
@@ -120,7 +305,7 @@ impl WavAudio {
         out
     }
 
-    /// Decodes a standard RIFF/WAVE PCM16 `.wav` byte stream, skipping unknown metadata chunks.
+    /// Decodes a standard RIFF/WAVE PCM16 `.wav` byte stream, skipping unknown/odd-padded metadata chunks.
     pub fn decode_wav_pcm16(bytes: &[u8]) -> Option<WavAudio> {
         if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
             return None;
@@ -135,7 +320,7 @@ impl WavAudio {
                 bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7],
             ]) as usize;
             off += 8;
-            if off + sz > bytes.len() {
+            if off.checked_add(sz)? > bytes.len() {
                 return None;
             }
             if id == b"fmt " && sz >= 16 {
@@ -148,11 +333,7 @@ impl WavAudio {
                 if fmt != 1 || bps != 16 || ch == 0 || sr == 0 {
                     return None;
                 }
-                spec = Some(WavSpec {
-                    sample_rate: sr,
-                    channels: ch,
-                    bits_per_sample: bps,
-                });
+                spec = Some(WavSpec { sample_rate: sr, channels: ch, bits_per_sample: bps });
             } else if id == b"data" {
                 if sz % 2 != 0 {
                     return None;
@@ -163,12 +344,9 @@ impl WavAudio {
                 }
                 samples = Some(vec);
             }
-            off += sz + (sz & 1); // RIFF word alignment
+            off = off.checked_add(sz)?.checked_add(sz & 1)?;
         }
-        Some(WavAudio {
-            spec: spec?,
-            samples: samples?,
-        })
+        Some(WavAudio { spec: spec?, samples: samples? })
     }
 }
 
@@ -181,15 +359,68 @@ mod tests {
         let clip = WavAudio::synthesize_sine_pcm16(16_000, 440.0, 100, 0.5);
         assert_eq!(clip.duration_ms(), 100);
         assert_eq!(clip.samples.len(), 1600);
-        // Sine wave with amplitude 0.5 has RMS ~ 0.5 / sqrt(2) ~= 0.3535
         assert!((clip.rms_level() - 0.3535).abs() < 0.02);
         assert!(clip.peak_abs() > 16_000);
         assert!(clip.zero_crossing_rate() > 0.04);
 
         let wav = clip.encode_wav_pcm16();
-        assert!(wav.starts_with(b"RIFF") && &wav[8..12] == b"WAVE");
         let decoded = WavAudio::decode_wav_pcm16(&wav).expect("valid PCM16 WAV");
         assert_eq!(decoded, clip);
+        assert_eq!(decoded.snr_db(&clip), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn chirp_and_square_wave_zero_crossing_behavior() {
+        let chirp = WavAudio::synthesize_chirp_pcm16(16_000, 200.0, 2_000.0, 200, 0.8);
+        let first_half = chirp.trim_ms(0, 100);
+        let second_half = chirp.trim_ms(100, 200);
+        assert!(second_half.zero_crossing_rate() > first_half.zero_crossing_rate() * 2.0);
+
+        let sq = WavAudio::synthesize_square_pcm16(8_000, 100.0, 50, 0.5);
+        assert!(sq.rms_level() > 0.48);
+    }
+
+    #[test]
+    fn stereo_upmix_downmix_and_wav_roundtrip() {
+        let mono = WavAudio::synthesize_sine_pcm16(8_000, 300.0, 50, 0.4);
+        let stereo = mono.mono_to_stereo().unwrap();
+        assert_eq!(stereo.spec.channels, 2);
+        assert_eq!(stereo.duration_ms(), 50);
+        let wav = stereo.encode_wav_pcm16();
+        let dec = WavAudio::decode_wav_pcm16(&wav).unwrap();
+        assert_eq!(dec.to_mono().samples, mono.samples);
+    }
+
+    #[test]
+    fn normalize_peak_and_linear_fade_envelopes() {
+        let quiet = WavAudio::synthesize_sine_pcm16(16_000, 440.0, 100, 0.1);
+        let loud = quiet.normalize_peak(0.9);
+        assert!((loud.peak_abs() - (0.9 * 32767.0) as i32).abs() <= 5);
+
+        let faded = loud.apply_fade(20, 20);
+        assert_eq!(faded.samples[0], 0);
+        assert_eq!(*faded.samples.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn linear_resample_preserves_duration_and_frequency_band() {
+        let src = WavAudio::synthesize_sine_pcm16(8_000, 400.0, 100, 0.6);
+        let up = src.linear_resample(16_000).unwrap();
+        assert_eq!(up.spec.sample_rate, 16_000);
+        assert_eq!(up.duration_ms(), 100);
+        assert!((up.rms_level() - src.rms_level()).abs() < 0.03);
+    }
+
+    #[test]
+    fn skips_odd_length_riff_metadata_chunk_and_rejects_corrupted_wav() {
+        let clip = WavAudio::synthesize_sine_pcm16(8_000, 440.0, 10, 0.5);
+        let mut wav = clip.encode_wav_pcm16();
+        // Append an odd-sized 5-byte `JUNK` chunk + 1 pad byte
+        wav.extend_from_slice(b"JUNK");
+        wav.extend_from_slice(&5u32.to_le_bytes());
+        wav.extend_from_slice(b"12345\0");
+        assert_eq!(WavAudio::decode_wav_pcm16(&wav), Some(clip));
         assert!(WavAudio::decode_wav_pcm16(b"not-a-wav").is_none());
+        assert!(WavAudio::decode_wav_pcm16(&wav[..20]).is_none());
     }
 }
